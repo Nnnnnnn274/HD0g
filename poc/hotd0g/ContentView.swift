@@ -27,6 +27,9 @@ struct ContentView: View {
     @StateObject private var console = Console()
     @State private var path = "/private/var/mobile/Media"
     @State private var connected = false
+    @State private var containerLocation: ContainerLocation?
+    @State private var containerError = ""
+    @State private var showContainerError = false
 
     private let background = Color(red: 0.06, green: 0.09, blue: 0.13)
     private let panel = Color(red: 0.10, green: 0.14, blue: 0.19)
@@ -47,6 +50,14 @@ struct ContentView: View {
             .background(background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .onAppear { console.start() }
+            .sheet(item: $containerLocation) { location in
+                ContainerBrowserView(rootPath: location.path)
+            }
+            .alert("Unable to open containers", isPresented: $showContainerError) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(containerError)
+            }
         }
         .tint(accent)
     }
@@ -129,7 +140,7 @@ struct ContentView: View {
                 .font(.headline)
                 .foregroundStyle(.white)
 
-            actionButton("App containers", subtitle: "Use the preset containers path", icon: "square.stack.3d.up", action: reachContainers)
+            actionButton("Browse app containers", subtitle: "Open the containers folder", icon: "square.stack.3d.up", action: reachContainers)
             actionButton("Photos route", subtitle: "Use the target path", icon: "photo.on.rectangle", enabled: !path.isEmpty, action: reachPhotos)
             actionButton("fid= route", subtitle: "Use the target path", icon: "number.square", enabled: !path.isEmpty, action: reachFid)
             actionButton("App identity", subtitle: "Show bundle, OS, build and user ID", icon: "person.crop.circle", action: showIdentity)
@@ -218,9 +229,23 @@ struct ContentView: View {
 
     func reachContainers() {
         if !connected { connect() }
-        report(route: "containers",
-               grant: asDict(hd_photos_grant("/private/var/mobile/Containers/Data/Application")),
-               resolvedKey: "url")
+        guard connected else {
+            containerError = "The service did not connect. Check the activity log for details."
+            showContainerError = true
+            return
+        }
+
+        let grant = asDict(hd_photos_grant("/private/var/mobile/Containers/Data/Application"))
+        let resolved = grant.str("url")
+        guard grant.bool("ok"), !resolved.isEmpty else {
+            containerError = String(describing: grant["error"] ?? grant["detail"] ?? "The folder could not be reached.")
+            console.append("[containers] not reached: \(containerError)")
+            showContainerError = true
+            return
+        }
+
+        console.append("[containers] opened \(resolved)")
+        containerLocation = ContainerLocation(path: resolved)
     }
 
     func showIdentity() {
@@ -268,6 +293,148 @@ private func asDict(_ v: Any?) -> [AnyHashable: Any] { v as? [AnyHashable: Any] 
 private extension Dictionary where Key == AnyHashable {
     func str(_ k: String) -> String { self[k] as? String ?? "" }
     func bool(_ k: String) -> Bool { self[k] as? Bool ?? false }
+}
+
+private struct ContainerLocation: Identifiable {
+    let id = UUID()
+    let path: String
+}
+
+private struct DirectoryEntry: Identifiable {
+    let path: String
+    let name: String
+    let isDirectory: Bool
+    let size: Int64
+
+    var id: String { path }
+
+    init?(_ value: [AnyHashable: Any]) {
+        guard let path = value["path"] as? String,
+              let name = value["name"] as? String else { return nil }
+        self.path = path
+        self.name = name
+        self.isDirectory = value.bool("isDir")
+        self.size = (value["size"] as? NSNumber)?.int64Value ?? 0
+    }
+}
+
+private struct ContainerBrowserView: View {
+    let rootPath: String
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var pathStack: [String] = []
+    @State private var entries: [DirectoryEntry] = []
+    @State private var error: String?
+
+    private let background = Color(red: 0.06, green: 0.09, blue: 0.13)
+    private let panel = Color(red: 0.10, green: 0.14, blue: 0.19)
+    private let accent = Color(red: 0.41, green: 0.91, blue: 0.72)
+
+    private var currentPath: String { pathStack.last ?? rootPath }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(currentPath)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+
+                if let error {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 20)
+                }
+
+                List {
+                    if entries.isEmpty && error == nil {
+                        Text("This folder is empty.")
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                    ForEach(entries) { entry in
+                        if entry.isDirectory {
+                            Button {
+                                pathStack.append(entry.path)
+                                load()
+                            } label: {
+                                entryRow(entry)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            entryRow(entry)
+                        }
+                    }
+                    .listRowBackground(panel)
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
+            .background(background.ignoresSafeArea())
+            .navigationTitle(pathStack.count > 1 ? URL(fileURLWithPath: currentPath).lastPathComponent : "Containers")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if pathStack.count > 1 {
+                        Button {
+                            pathStack.removeLast()
+                            load()
+                        } label: {
+                            Label("Back", systemImage: "chevron.left")
+                        }
+                    }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        load()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                if pathStack.isEmpty {
+                    pathStack = [rootPath]
+                    load()
+                }
+            }
+        }
+        .tint(accent)
+    }
+
+    private func entryRow(_ entry: DirectoryEntry) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: entry.isDirectory ? "folder.fill" : "doc.fill")
+                .foregroundStyle(accent)
+                .frame(width: 24)
+            Text(entry.name)
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            if entry.isDirectory {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.45))
+            } else {
+                Text(ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file))
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+        }
+        .padding(.vertical, 6)
+        .accessibilityLabel(entry.isDirectory ? "Folder, \(entry.name)" : "File, \(entry.name)")
+    }
+
+    private func load() {
+        let result = asDict(hd_list(currentPath))
+        let values = result["entries"] as? [[AnyHashable: Any]] ?? []
+        entries = values.compactMap(DirectoryEntry.init)
+        error = result.bool("ok") ? nil : "Unable to list this folder (errno \(result["errnoValue"] ?? "?"))."
+    }
 }
 
 private extension View {
